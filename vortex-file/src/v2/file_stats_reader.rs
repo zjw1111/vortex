@@ -263,9 +263,11 @@ mod tests {
     use super::*;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-        VortexSession::empty()
+        let session = VortexSession::empty()
             .with::<LayoutSession>()
-            .with::<RuntimeSession>()
+            .with::<RuntimeSession>();
+        vortex_functions::initialize(&session);
+        session
     });
 
     struct CountingSegments(Arc<TestSegments>, AtomicUsize);
