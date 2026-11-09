@@ -376,6 +376,56 @@ async fn decimal_writer_uses_default_or_session_restrictions(
     Ok(())
 }
 
+/// Decimal columns are never dictionary-encoded by the dict layout, so they take its fallback path.
+/// That path must still allow integer dictionaries, so a low-cardinality decimal can be written as
+/// byte parts whose most significant part is dict-encoded, and must read back unchanged.
+#[rstest]
+#[case::non_nullable(Validity::NonNullable)]
+#[case::nullable(Validity::AllValid)]
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn decimal_byte_parts_with_nested_dict_roundtrip(
+    #[case] validity: Validity,
+) -> VortexResult<()> {
+    let distinct = [
+        1_234_567_890_123_456i64,
+        -987_654_321_098_765,
+        42,
+        555_555_555_555_555,
+    ];
+    let values = (0..16_384usize)
+        .map(|i| distinct[(i * 7 + i / 3) % distinct.len()])
+        .collect::<Buffer<i64>>();
+    let decimal = DecimalArray::new(values, DecimalDType::new(18, 2), validity).into_array();
+    let array = StructArray::from_fields(&[("decimal", decimal)])?.into_array();
+
+    let mut buffer = ByteBufferMut::empty();
+    SESSION
+        .write_options()
+        .write(&mut buffer, array.clone().to_array_stream())
+        .await?;
+    let actual = SESSION
+        .open_options()
+        .open_buffer(buffer)?
+        .scan()?
+        .into_array_stream()?
+        .read_all()
+        .await?;
+
+    let has_dict_msp = actual.depth_first_traversal().any(|array| {
+        array
+            .as_opt::<DecimalByteParts>()
+            .is_some_and(|parts| parts.msp().is::<Dict>())
+    });
+    assert!(
+        has_dict_msp,
+        "expected a dict-encoded msp in {}",
+        actual.display_tree()
+    );
+    assert_arrays_eq!(actual, array, &mut SESSION.create_execution_ctx());
+    Ok(())
+}
+
 #[tokio::test]
 #[cfg_attr(miri, ignore)]
 async fn test_round_trip_many_types() {
