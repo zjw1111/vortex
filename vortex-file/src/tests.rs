@@ -40,6 +40,7 @@ use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::assert_arrays_eq;
 use vortex_array::builders::MapBuilder;
+use vortex_array::dtype::BigCast;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::FieldPath;
@@ -71,6 +72,7 @@ use vortex_array::extension::datetime::Timestamp;
 use vortex_array::extension::datetime::TimestampOptions;
 use vortex_array::field_path;
 use vortex_array::flatbuffers::WriteFlatBufferExt;
+use vortex_array::match_each_decimal_value_type;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::ScalarValue;
 use vortex_array::scalar_fn::ScalarFnVTableExt;
@@ -376,34 +378,35 @@ async fn decimal_writer_uses_default_or_session_restrictions(
     Ok(())
 }
 
-/// Decimal columns are never dictionary-encoded by the dict layout, so they take its fallback path.
-/// That path must still allow integer dictionaries, so a low-cardinality decimal can be written as
-/// byte parts whose most significant part is dict-encoded, and must read back unchanged.
+/// Low-cardinality decimal columns of every values width are written as dict layouts and read back
+/// unchanged.
 #[rstest]
-#[case::non_nullable(Validity::NonNullable)]
-#[case::nullable(Validity::AllValid)]
 #[tokio::test]
 #[cfg_attr(miri, ignore)]
-async fn decimal_byte_parts_with_nested_dict_roundtrip(
-    #[case] validity: Validity,
+async fn low_cardinality_decimal_uses_dict_layout(
+    #[values(4, 9, 18, 38, 76)] precision: u8,
+    #[values(Validity::NonNullable, Validity::AllValid)] validity: Validity,
 ) -> VortexResult<()> {
-    let distinct = [
-        1_234_567_890_123_456i64,
-        -987_654_321_098_765,
-        42,
-        555_555_555_555_555,
-    ];
-    let values = (0..16_384usize)
-        .map(|i| distinct[(i * 7 + i / 3) % distinct.len()])
-        .collect::<Buffer<i64>>();
-    let decimal = DecimalArray::new(values, DecimalDType::new(18, 2), validity).into_array();
-    let array = StructArray::from_fields(&[("decimal", decimal)])?.into_array();
+    let decimal_dtype = DecimalDType::new(precision, 2);
+    let distinct = [1234i64, -987, 42, 5555];
+    let decimal = match_each_decimal_value_type!(decimal_dtype.canonical_values_type(), |T| {
+        let values = (0..16_384usize)
+            .map(|i| {
+                <T as BigCast>::from(distinct[(i * 7 + i / 3) % distinct.len()])
+                    .vortex_expect("value fits the precision")
+            })
+            .collect::<Buffer<T>>();
+        DecimalArray::new(values, decimal_dtype, validity)
+    });
+    let array = StructArray::from_fields(&[("decimal", decimal.into_array())])?.into_array();
 
     let mut buffer = ByteBufferMut::empty();
-    SESSION
+    let summary = SESSION
         .write_options()
         .write(&mut buffer, array.clone().to_array_stream())
         .await?;
+    assert!(layout_has_dict(summary.footer().layout().as_ref()));
+
     let actual = SESSION
         .open_options()
         .open_buffer(buffer)?
@@ -411,7 +414,40 @@ async fn decimal_byte_parts_with_nested_dict_roundtrip(
         .into_array_stream()?
         .read_all()
         .await?;
+    assert_arrays_eq!(actual, array, &mut SESSION.create_execution_ctx());
+    Ok(())
+}
 
+/// A wide decimal with unique values is not dictionary encoded by the dict layout, but its byte
+/// parts are still compressed with every scheme, so the low-cardinality most significant part can
+/// use an integer dictionary.
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn rejected_decimal_keeps_nested_int_dict() -> VortexResult<()> {
+    let distinct = [3i128, -5, 7, 11];
+    let values = (0..16_384usize)
+        .map(|i| {
+            (distinct[(i * 7 + i / 3) % distinct.len()] << 64) + i128::try_from(i * 31).unwrap()
+        })
+        .collect::<Buffer<i128>>();
+    let decimal = DecimalArray::new(values, DecimalDType::new(38, 2), Validity::NonNullable);
+    let array = StructArray::from_fields(&[("decimal", decimal.into_array())])?.into_array();
+
+    let mut buffer = ByteBufferMut::empty();
+    let summary = SESSION
+        .write_options()
+        .disable_editions()
+        .write(&mut buffer, array.clone().to_array_stream())
+        .await?;
+    assert!(!layout_has_dict(summary.footer().layout().as_ref()));
+
+    let actual = SESSION
+        .open_options()
+        .open_buffer(buffer)?
+        .scan()?
+        .into_array_stream()?
+        .read_all()
+        .await?;
     let has_dict_msp = actual.depth_first_traversal().any(|array| {
         array
             .as_opt::<DecimalByteParts>()
